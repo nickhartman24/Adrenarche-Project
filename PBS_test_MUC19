@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+import os
+import sys
+from itertools import product
+
+import allel
+import numpy as np
+import pandas as pd
+import zarr
+
+"""
+Compute PBS for all AMR × (SAS/EAS) × EUR population triples in non-overlapping windows.
+
+Usage:
+  python -u muc19_PBS_test.py <chrom> <window_size_kb>
+
+Example:
+  python -u muc19_PBS_test.py 12 50
+"""
+
+
+# -----------------------------
+# I/O helpers
+# -----------------------------
+def load_callset_pos_samples(chrom: int):
+    """
+    Load genotype callset and positions from a per-chromosome Zarr store.
+
+    Expected Zarr layout:
+      /.../tgp_chr{chrom}.zarr/
+        samples                      (object array of sample IDs; recommended)
+        {chrom}/variants/POS
+        {chrom}/calldata/GT
+    """
+    zarr_path = f"/pl/active/villanea_lab/nickhart_data/Adrenarche/PBS/Peede_test/tgp_chr{chrom}.zarr"
+    zg = zarr.open_group(zarr_path, mode="r")
+
+    gt = zg[f"{chrom}/calldata/GT"]
+    pos = allel.SortedIndex(zg[f"{chrom}/variants/POS"])
+    samples = zg["samples"][:] if "samples" in zg else None
+
+    return gt, pos, samples, zarr_path
+
+
+def load_windows_df(window_size_kb: int) -> pd.DataFrame:
+    """
+    Load window coordinates. Must contain CHR, START, STOP.
+    """
+    windows_path = (
+        f"/pl/active/villanea_lab/nickhart_data/Adrenarche/PBS/Peede_test/"
+        f"{window_size_kb}kb_muc19_coordinates.csv"
+    )
+    w = pd.read_csv(windows_path)
+
+    required = {"CHR", "START", "STOP"}
+    missing = required - set(w.columns)
+    if missing:
+        raise SystemExit(f"ERROR: windows file missing columns: {sorted(missing)}")
+
+    # Normalize CHR robustly (supports 12, "12", "chr12")
+    w["CHR"] = w["CHR"].astype(str).str.replace("^chr", "", regex=True).astype(int)
+    w["START"] = w["START"].astype(np.int64)
+    w["STOP"] = w["STOP"].astype(np.int64)
+
+    return w, windows_path
+
+
+def load_panel_df(panel_path: str) -> pd.DataFrame:
+    """
+    Load 1000G panel file with header:
+      sample  pop  super_pop  gender  ...
+
+    Returns standardized columns: IND, POP, SUPERPOP
+    """
+    panel = pd.read_csv(panel_path, sep="\t", dtype=str)
+
+    needed = ["sample", "pop", "super_pop"]
+    for c in needed:
+        if c not in panel.columns:
+            raise SystemExit(f"ERROR: panel file missing expected column {c!r}. Columns: {list(panel.columns)}")
+
+    panel = panel[needed].copy()
+    panel.columns = ["IND", "POP", "SUPERPOP"]
+
+    for c in ["IND", "POP", "SUPERPOP"]:
+        panel[c] = panel[c].astype(str).str.strip()
+
+    return panel
+
+
+def align_panel_to_zarr_samples(panel: pd.DataFrame, zarr_samples) -> pd.DataFrame:
+    """
+    Reorder/align panel rows to match the Zarr/VCF sample order.
+    Returns a meta_df whose row index corresponds to GT sample axis indices.
+    """
+    if zarr_samples is None:
+        raise SystemExit(
+            "ERROR: Zarr store does not contain a 'samples' array. "
+            "Add it first, or you cannot safely align population labels to GT sample order."
+        )
+
+    samples = pd.Series([str(x).strip() for x in zarr_samples], name="IND")
+    meta = samples.to_frame().merge(panel, on="IND", how="left")
+
+    missing = int(meta["POP"].isna().sum())
+    if missing:
+        ex = meta.loc[meta["POP"].isna(), "IND"].head(10).tolist()
+        raise SystemExit(
+            f"ERROR: {missing} samples in Zarr are missing from the panel file. "
+            f"First few missing: {ex}"
+        )
+
+    return meta.reset_index(drop=True)
+
+
+# -----------------------------
+# PBS math
+# -----------------------------
+def calc_fst_per_region(ac1, ac2) -> float:
+    num, den = allel.hudson_fst(ac1, ac2)
+    den_sum = np.nansum(den)
+    fst = (np.nansum(num) / den_sum) if den_sum != 0 else 0.0
+    return max(float(fst), 0.0)
+
+
+def calc_pbs_per_region(gt: allel.GenotypeArray, pop_a_idx, pop_b_idx, pop_c_idx) -> float:
+    samp_list = np.concatenate([pop_a_idx, pop_b_idx, pop_c_idx])
+    seg_mask = gt.take(samp_list, axis=1).count_alleles().is_segregating()
+    if int(seg_mask.sum()) == 0:
+        return np.nan
+
+    a_ac = gt.take(pop_a_idx, axis=1).count_alleles()
+    b_ac = gt.take(pop_b_idx, axis=1).count_alleles()
+    c_ac = gt.take(pop_c_idx, axis=1).count_alleles()
+
+    a_b_fst = min(calc_fst_per_region(a_ac, b_ac), 0.99999)
+    a_c_fst = min(calc_fst_per_region(a_ac, c_ac), 0.99999)
+    c_b_fst = min(calc_fst_per_region(c_ac, b_ac), 0.99999)
+
+    pbs = ((-np.log(1.0 - a_b_fst)) + (-np.log(1.0 - a_c_fst)) - (-np.log(1.0 - c_b_fst))) / 2.0
+    return float(pbs)
+
+
+# -----------------------------
+# Main PBS workflow
+# -----------------------------
+def pbs_windows(chrom: int, window_size_kb: int):
+    panel_path = "/pl/active/villanea_lab/nickhart_data/Adrenarche/PBS/test/integrated_call_samples_v3.20130502.ALL.panel"
+    out_dir = "/pl/active/villanea_lab/nickhart_data/Adrenarche/PBS/Peede_test/muc19_results"
+    os.makedirs(out_dir, exist_ok=True)
+
+    # Load Zarr
+    callset, all_pos, zarr_samples, zarr_path = load_callset_pos_samples(chrom)
+
+    # Load and align panel
+    panel = load_panel_df(panel_path)
+    meta_df = align_panel_to_zarr_samples(panel, zarr_samples)
+
+    # Determine populations
+    asn_pops = np.unique(meta_df[(meta_df["SUPERPOP"] == "SAS") | (meta_df["SUPERPOP"] == "EAS")]["POP"].values)
+    eur_pops = np.unique(meta_df[meta_df["SUPERPOP"] == "EUR"]["POP"].values)
+    amr_pops = np.unique(meta_df[meta_df["SUPERPOP"] == "AMR"]["POP"].values)
+    combos = list(product(amr_pops, asn_pops, eur_pops))
+
+    # Sample indices per pop (aligned to GT)
+    samp_idx = {pop: meta_df.index[meta_df["POP"] == pop].to_numpy() for pop in np.unique(meta_df["POP"].values)}
+
+    # Load windows
+    windows_df, windows_path = load_windows_df(window_size_kb)
+    chr_windows = windows_df[windows_df["CHR"] == int(chrom)].copy()
+    n_winds = chr_windows.shape[0]
+    if n_winds == 0:
+        raise SystemExit(f"ERROR: no windows found for chrom {chrom} in {windows_path}")
+
+    starts = chr_windows["START"].to_numpy(dtype=np.int64)
+    stops = chr_windows["STOP"].to_numpy(dtype=np.int64)
+
+    # Debug header
+    print("Zarr path:", zarr_path)
+    print("Windows path:", windows_path)
+    print("Panel path:", panel_path)
+    print("Output dir:", out_dir)
+    print("chrom:", chrom, "window_size_kb:", window_size_kb)
+    print("GT shape:", callset.shape, "(variants, samples, ploidy)")
+    print("POS length:", all_pos.shape[0])
+    print("n_samples:", callset.shape[1], "n_panel_rows(aligned):", meta_df.shape[0])
+    print("windows this chrom:", n_winds)
+    print("AMR pops:", len(amr_pops), "ASN(SAS/EAS) pops:", len(asn_pops), "EUR pops:", len(eur_pops))
+    print("population triples:", len(combos))
+    sys.stdout.flush()
+
+    # Allocate results: one vector (len=n_winds) per triple
+    results = {combo: np.full(n_winds, np.nan, dtype=float) for combo in combos}
+
+    # Compute
+    for w in range(n_winds):
+        wind_loc = all_pos.locate_range(int(starts[w]), int(stops[w]))
+        gt_w = allel.GenotypeArray(callset[wind_loc])
+
+        if (w == 0) or ((w + 1) % 20 == 0) or (w + 1 == n_winds):
+            print(f"window {w+1}/{n_winds}: start={starts[w]} stop={stops[w]} nvars={gt_w.shape[0]}")
+            sys.stdout.flush()
+
+        for a_pop, b_pop, c_pop in combos:
+            results[(a_pop, b_pop, c_pop)][w] = calc_pbs_per_region(
+                gt=gt_w,
+                pop_a_idx=samp_idx[a_pop],
+                pop_b_idx=samp_idx[b_pop],
+                pop_c_idx=samp_idx[c_pop],
+            )
+
+    # Write: one file per triple, no overwrites
+    for a_pop, b_pop, c_pop in combos:
+        out_path = f"{out_dir}/{a_pop.lower()}_{b_pop.lower()}_{c_pop.lower()}_pbs_chr{chrom}_{window_size_kb}kb.txt"
+        np.savetxt(out_path, results[(a_pop, b_pop, c_pop)], fmt="%1.15f")
+
+    print("Done. Wrote", len(combos), "files to", out_dir)
+    sys.stdout.flush()
+
+
+def main():
+    if len(sys.argv) != 3:
+        raise SystemExit("Usage: python -u muc19_PBS_test.py <chrom> <window_size_kb>")
+
+    chrom = int(sys.argv[1])
+    window_size_kb = int(sys.argv[2])
+    pbs_windows(chrom=chrom, window_size_kb=window_size_kb)
+
+
+if __name__ == "__main__":
+    main()
